@@ -1,0 +1,291 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag/branch/commit to release (production requires a tag like v1.2.3)"
+        required: true
+        type: string
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - production
+          - staging
+        default: production
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      environment: ${{ steps.resolve.outputs.environment }}
+    steps:
+      - id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_ENV: ${{ inputs.environment }}
+          PUSH_REF: ${{ github.ref_name }}
+        run: |
+          case "$EVENT" in
+            workflow_dispatch) REF="$INPUT_REF"; TARGET="$INPUT_ENV" ;;
+            push)              REF="$PUSH_REF";  TARGET="production" ;;
+            *) echo "Unsupported event: $EVENT"; exit 1 ;;
+          esac
+          [ -n "$REF" ] || { echo "No ref given"; exit 1; }
+          if [ "$TARGET" = "production" ] && ! [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Production releases must be a version tag like v1.2.3 (got: $REF)"
+            exit 1
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "environment=$TARGET" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+      image_prefix: ${{ steps.meta.outputs.image_prefix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Compute image tag
+        id: meta
+        env:
+          REF: ${{ needs.prepare.outputs.ref }}
+        run: |
+          FULL_SHA=$(git rev-parse HEAD)
+          SAFE_REF=$(printf '%s' "$REF" | tr -c 'A-Za-z0-9_.-' '-')
+          echo "sha=$FULL_SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=${SAFE_REF}-${FULL_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "image_prefix=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      # Bpsv2 VMs are Arm64, so images are built for linux/arm64.
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push backend, frontend and admin (arm64)
+        env:
+          PREFIX: ${{ steps.meta.outputs.image_prefix }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          DOMAIN: ${{ vars.DOMAIN }}
+        run: |
+          [ -n "$DOMAIN" ] || { echo "Set the DOMAIN repo variable"; exit 1; }
+          for svc in backend frontend admin; do
+            EXTRA=""
+            if [ "$svc" != "backend" ]; then EXTRA="--build-arg VITE_API_URL=https://$DOMAIN"; fi
+            docker buildx build $EXTRA \
+              --platform linux/arm64 \
+              --cache-from "type=gha,scope=$svc" \
+              --cache-to "type=gha,scope=$svc,mode=max" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$SHA" \
+              --label "org.opencontainers.image.version=$TAG" \
+              -t "$PREFIX/$svc:$TAG" \
+              --push "./$svc"
+          done
+
+  terraform:
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment: ${{ needs.prepare.outputs.environment }}
+    outputs:
+      subnet_id: ${{ steps.tf.outputs.subnet_id }}
+      server_host: ${{ steps.tf.outputs.server_host }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.0"
+          terraform_wrapper: false
+
+      - name: Setup state storage, init, apply
+        id: tf
+        working-directory: ./terraform
+        env:
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          TF_VAR_ssh_cidr: ${{ vars.SSH_CIDR || '0.0.0.0/0' }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -e
+
+          LOCATION="swedencentral"
+          STATE_RG="tfstate-rg"
+          STATE_SA="tfstate$(printf '%s' "$ARM_SUBSCRIPTION_ID" | sha256sum | cut -c1-12)"
+          STATE_CONTAINER="tfstate"
+
+          az group create -n "$STATE_RG" -l "$LOCATION" -o none
+
+          az storage account show -n "$STATE_SA" -g "$STATE_RG" -o none 2>/dev/null || {
+            az storage account create -n "$STATE_SA" -g "$STATE_RG" -l "$LOCATION" \
+              --sku Standard_LRS --min-tls-version TLS1_2 \
+              --allow-blob-public-access false -o none
+            az storage account blob-service-properties update \
+              -n "$STATE_SA" -g "$STATE_RG" --enable-versioning true -o none
+          }
+
+          export ARM_ACCESS_KEY=$(az storage account keys list -n "$STATE_SA" -g "$STATE_RG" \
+            --query '[0].value' -o tsv)
+          echo "::add-mask::$ARM_ACCESS_KEY"
+
+          az storage container create -n "$STATE_CONTAINER" \
+            --account-name "$STATE_SA" --account-key "$ARM_ACCESS_KEY" -o none
+
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/tf_key
+          chmod 600 ~/.ssh/tf_key
+          ssh-keygen -y -f ~/.ssh/tf_key > ~/.ssh/id_ed25519.pub
+          rm -f ~/.ssh/tf_key
+          export TF_VAR_ssh_public_key_path="$HOME/.ssh/id_ed25519.pub"
+
+          terraform init \
+            -backend-config="resource_group_name=$STATE_RG" \
+            -backend-config="storage_account_name=$STATE_SA" \
+            -backend-config="container_name=$STATE_CONTAINER" \
+            -backend-config="key=main.tfstate"
+
+          terraform validate
+          terraform apply -auto-approve
+
+          echo "subnet_id=$(terraform output -raw created_subnet_id)" >> "$GITHUB_OUTPUT"
+          echo "server_host=$(terraform output -raw vm_public_ip)" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: [prepare, build, terraform]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.prepare.outputs.environment }}
+    env:
+      HOST: ${{ needs.terraform.outputs.server_host }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ansible
+        run: pip install "ansible-core>=2.16,<2.18"
+
+      - name: Prepare SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -e
+          [ -n "$HOST" ] || { echo "Server host is empty"; exit 1; }
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          : > ~/.ssh/known_hosts
+          for i in $(seq 1 30); do
+            OUT=$(ssh-keyscan -T 5 -H "$HOST" 2>/dev/null || true)
+            if [ -n "$OUT" ]; then echo "$OUT" >> ~/.ssh/known_hosts; break; fi
+            echo "Waiting for SSH on $HOST..."
+            sleep 10
+          done
+          ssh-keygen -F "$HOST" > /dev/null || { echo "Server $HOST not reachable over SSH"; exit 1; }
+
+      - name: Run the Ansible playbook
+        env:
+          SSH_USER: ${{ vars.SSH_USER || 'azureuser' }}
+          DOMAIN: ${{ vars.DOMAIN }}
+          CERT_EMAIL: ${{ vars.CERT_EMAIL }}
+          IMAGE_PREFIX: ${{ needs.build.outputs.image_prefix }}
+          IMAGE_TAG: ${{ needs.build.outputs.tag }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BACKEND_ENV: ${{ secrets.BACKEND_ENV }}
+          ANSIBLE_FORCE_COLOR: "1"
+        run: |
+          set -e
+          umask 077
+
+          jq -n '{
+            image_prefix: $ENV.IMAGE_PREFIX,
+            image_tag: $ENV.IMAGE_TAG,
+            domain: $ENV.DOMAIN,
+            cert_email: $ENV.CERT_EMAIL,
+            ghcr_user: $ENV.GHCR_USER,
+            ghcr_token: $ENV.GHCR_TOKEN,
+            backend_env: $ENV.BACKEND_ENV
+          }' > "$RUNNER_TEMP/extra-vars.json"
+
+          cd ansible
+          ansible-playbook -i "$HOST," -u "$SSH_USER" \
+            --private-key ~/.ssh/deploy_key \
+            -e "@$RUNNER_TEMP/extra-vars.json" \
+            site.yml
+
+      - name: Clean up secrets
+        if: always()
+        run: rm -f "$RUNNER_TEMP/extra-vars.json" ~/.ssh/deploy_key
+
+      - name: Release summary
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+          VERSION: ${{ needs.prepare.outputs.ref }}
+          TAG: ${{ needs.build.outputs.tag }}
+          SHA: ${{ needs.build.outputs.sha }}
+          TARGET_ENV: ${{ needs.prepare.outputs.environment }}
+          SUBNET_ID: ${{ needs.terraform.outputs.subnet_id }}
+          ACTOR: ${{ github.actor }}
+          DOMAIN: ${{ vars.DOMAIN }}
+        run: |
+          {
+            echo "## Release $VERSION -> $TARGET_ENV: $STATUS"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Server host | $HOST |"
+            echo "| Azure Subnet ID | $SUBNET_ID |"
+            echo "| Version | $VERSION |"
+            echo "| Commit | $SHA |"
+            echo "| Image tag | $TAG |"
+            echo "| Requested by | $ACTOR |"
+            echo "| Site | https://$DOMAIN/ |"
+            echo "| Admin | https://$DOMAIN/admin/ |"
+          } >> "$GITHUB_STEP_SUMMARY"

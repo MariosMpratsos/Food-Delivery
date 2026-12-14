@@ -1,0 +1,138 @@
+---
+- name: Deploy
+  hosts: all
+  become: true
+  vars:
+    app_dir: /opt/app
+
+  tasks:
+    - name: Check DOMAIN and CERT_EMAIL are set
+      ansible.builtin.assert:
+        that:
+          - domain | default('') | length > 0
+          - cert_email | default('') | length > 0
+        fail_msg: "Set the repo variables DOMAIN and CERT_EMAIL in GitHub (Settings > Secrets and variables > Actions > Variables)"
+
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+      failed_when: false
+
+    - name: Install docker, compose, nginx and certbot
+      ansible.builtin.apt:
+        name: [docker.io, docker-compose-v2, nginx, certbot]
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    # 1 GiB RAM is tight for 3 containers, so add swap
+    - name: Create swap file
+      ansible.builtin.shell: |
+        fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+      args:
+        creates: /swapfile
+
+    - name: Keep swap after reboot
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "/swapfile none swap sw 0 0"
+
+    - name: Start docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    # ---------- Certificate ----------
+    - name: Remove default nginx site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+
+    - name: Check if the certificate exists
+      ansible.builtin.stat:
+        path: "/etc/letsencrypt/live/{{ domain }}/fullchain.pem"
+      register: cert
+
+    - name: Stop nginx so port 80 is free
+      ansible.builtin.service:
+        name: nginx
+        state: stopped
+      when: not cert.stat.exists
+
+    - name: Get the certificate
+      ansible.builtin.command: >
+        certbot certonly --standalone
+        -d {{ domain }} --email {{ cert_email }}
+        --agree-tos --non-interactive
+        --pre-hook "systemctl stop nginx"
+        --post-hook "systemctl start nginx"
+      when: not cert.stat.exists
+
+    # ---------- App ----------
+    - name: Create app directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+
+    - name: Copy docker-compose.yml
+      ansible.builtin.copy:
+        src: ../docker-compose.yml
+        dest: "{{ app_dir }}/docker-compose.yml"
+
+    - name: Write .env
+      ansible.builtin.copy:
+        dest: "{{ app_dir }}/.env"
+        mode: "0600"
+        content: |
+          IMAGE_PREFIX={{ image_prefix }}
+          IMAGE_TAG={{ image_tag }}
+
+    - name: Write backend.env
+      ansible.builtin.copy:
+        dest: "{{ app_dir }}/backend.env"
+        mode: "0600"
+        content: "{{ backend_env }}\n"
+      no_log: true
+
+    # ---------- Nginx ----------
+    - name: Copy nginx config
+      ansible.builtin.template:
+        src: ../nginx/nginx.conf.j2
+        dest: /etc/nginx/conf.d/app.conf
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: Test nginx config
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Start nginx
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+    - name: Apply nginx changes now
+      ansible.builtin.meta: flush_handlers
+
+    # ---------- Containers ----------
+    - name: Log in to GHCR
+      ansible.builtin.shell: echo "$TOKEN" | docker login ghcr.io -u "{{ ghcr_user }}" --password-stdin
+      environment:
+        TOKEN: "{{ ghcr_token }}"
+      no_log: true
+
+    - name: Pull and start containers
+      ansible.builtin.shell: docker compose pull && docker compose up -d --remove-orphans
+      args:
+        chdir: "{{ app_dir }}"
+
+    - name: Log out of GHCR
+      ansible.builtin.command: docker logout ghcr.io
+
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded

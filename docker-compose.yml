@@ -1,0 +1,24 @@
+services:
+  backend:
+    image: ${IMAGE_PREFIX}/backend:${IMAGE_TAG}
+    env_file: backend.env
+    volumes:
+      - uploads:/app/uploads
+    ports:
+      - "127.0.0.1:5000:5000"
+    restart: unless-stopped
+
+  frontend:
+    image: ${IMAGE_PREFIX}/frontend:${IMAGE_TAG}
+    ports:
+      - "127.0.0.1:3000:80"
+    restart: unless-stopped
+
+  admin:
+    image: ${IMAGE_PREFIX}/admin:${IMAGE_TAG}
+    ports:
+      - "127.0.0.1:3001:80"
+    restart: unless-stopped
+
+volumes:
+  uploads:

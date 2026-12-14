@@ -1,2 +1,11 @@
 config.bat
 node_modules
+deploy_key
+deploy_key.pub
+.env
+*.env
+node_modules
+dist
+.terraform/
+*.tfstate
+*.tfstate.*
