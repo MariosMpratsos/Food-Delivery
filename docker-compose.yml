@@ -11,13 +11,13 @@ services:
   frontend:
     image: ${IMAGE_PREFIX}/frontend:${IMAGE_TAG}
     ports:
-      - "127.0.0.1:3000:80"
+      - "127.0.0.1:3000:3000"
     restart: unless-stopped
 
   admin:
     image: ${IMAGE_PREFIX}/admin:${IMAGE_TAG}
     ports:
-      - "127.0.0.1:3001:80"
+      - "127.0.0.1:3001:3001"
     restart: unless-stopped
 
 volumes:
